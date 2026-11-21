@@ -359,6 +359,8 @@ export interface AVPlayerOptions {
 }
 
 export interface AVPlayerLoadOptions {
+  /** Aborts this load and subsequent HTTP reads for the media source. */
+  signal?: AbortSignal
   /**
    * 源扩展名
    * 强制指定扩展名，对没有扩展名的 url 链接使用
@@ -711,6 +713,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   private subtitleRender: SubtitleRender
 
   private externalSubtitleTasks: ExternalSubtitleTask[]
+  private removeFetchAbortListeners = new Map<string, () => void>()
 
   private changingStreamPending: {
     pending: PromisePending
@@ -1438,7 +1441,22 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
    * @param externalSubtitle 
    * @returns 
    */
-  public async loadExternalSubtitle(externalSubtitle: ExternalSubtitle) {
+  private watchFetchAbort(taskId: string, signal?: AbortSignal, deadline?: AbortSignal) {
+    const cancel = () => {
+      void AVPlayer.IOThread.cancelFetch(taskId).catch(() => {})
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    deadline?.addEventListener('abort', cancel, { once: true })
+    this.removeFetchAbortListeners.set(taskId, () => {
+      signal?.removeEventListener('abort', cancel)
+      deadline?.removeEventListener('abort', cancel)
+    })
+    return () => deadline?.removeEventListener('abort', cancel)
+  }
+
+  public async loadExternalSubtitle(externalSubtitle: ExternalSubtitle, signal?: AbortSignal, deadline?: AbortSignal) {
+    signal?.throwIfAborted()
+    deadline?.throwIfAborted()
 
     if (this.status === AVPlayerStatus.DESTROYING || this.status === AVPlayerStatus.DESTROYED) {
       logger.fatal('player has already destroyed')
@@ -1463,123 +1481,145 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       ioloader2DemuxerChannel
     }, externalSubtitle)
 
-    let ext = ''
-    let ret = 0
+    const stopDeadline = is.string(externalSubtitle.source)
+      ? this.watchFetchAbort(taskId, signal, deadline)
+      : undefined
 
-    let flags = 0
+    try {
+      let ext = ''
+      let ret = 0
 
-    if (is.string(externalSubtitle.source)) {
-      flags |= IOFlags.NETWORK
-      ext = urlUtils.parse(externalSubtitle.source).file.split('.').pop()
-      ret = await AVPlayer.IOThread.registerTask
-        .transfer(ioloader2DemuxerChannel.port1)
-        .invoke({
-          type: IOType.Fetch,
-          info: {
-            url: externalSubtitle.source
-          },
-          range: {
-            from: -1,
-            to: -1
-          },
-          taskId: taskId,
-          options: {
-            isLive: this.isLive_
-          },
-          rightPort: ioloader2DemuxerChannel.port1,
-          stats: addressof(this.GlobalData.stats)
-        })
-    }
-    else {
-      ext = externalSubtitle.source.name.split('.').pop()
-      ret = await AVPlayer.IOThread.registerTask
-        .transfer(ioloader2DemuxerChannel.port1)
-        .invoke({
-          type: IOType.File,
-          info: {
-            file: externalSubtitle.source
-          },
-          range: {
-            from: -1,
-            to: -1
-          },
-          taskId: taskId,
-          options: {
-            isLive: this.isLive_
-          },
-          rightPort: ioloader2DemuxerChannel.port1,
-          stats: addressof(this.GlobalData.stats)
-        })
-    }
+      let flags = 0
 
-    if (ret < 0) {
-      logger.fatal(`register io task failed, ret: ${ret}, taskId: ${this.taskId}`)
-    }
-
-    await AVPlayer.DemuxerThread.registerTask.transfer(ioloader2DemuxerChannel.port2)
-      .invoke({
-        taskId: taskId,
-        leftPort: ioloader2DemuxerChannel.port2,
-        format: Ext2Format[ext],
-        stats: nullptr,
-        isLive: false,
-        flags,
-        avpacketList: addressof(this.GlobalData.avpacketList),
-        avpacketListMutex: addressof(this.GlobalData.avpacketListMutex)
-      })
-
-    ret = await AVPlayer.DemuxerThread.openStream(taskId)
-    if (ret < 0) {
-      logger.fatal(`open external subtitle failed, ret: ${ret}, taskId: ${taskId}`)
-    }
-    let formatContext = await AVPlayer.DemuxerThread.analyzeStreams(taskId)
-    if (is.number(formatContext)) {
-      logger.fatal(`analyze stream failed, ret: ${formatContext}`)
-      return
-    }
-    else if (!formatContext.streams.length) {
-      logger.fatal('not found any stream')
-    }
-
-    const stream = formatContext.streams[0]
-
-    this.formatContext.streams.push(stream)
-
-    externalSubtitleTask.streamId = stream.id
-
-    if (externalSubtitle.lang) {
-      stream.metadata[AVStreamMetadataKey.LANGUAGE] = externalSubtitle.lang
-    }
-    if (externalSubtitle.title) {
-      stream.metadata[AVStreamMetadataKey.TITLE] = externalSubtitle.title
-    }
-
-    const handleStatus = this.status === AVPlayerStatus.PAUSED
-      || this.status === AVPlayerStatus.PLAYED
-      || this.status === AVPlayerStatus.SEEKING
-      || this.status === AVPlayerStatus.CHANGING
-
-    if (handleStatus) {
-      await AVPlayer.DemuxerThread.seek(taskId, this.currentTime, AVSeekFlags.FRAME)
-    }
-
-    if (defined(ENABLE_SUBTITLE_RENDER)) {
-      if (handleStatus && !this.subtitleRender) {
-        await this.createSubtitleRender(stream, taskId)
-        this.subtitleRender.start()
+      if (is.string(externalSubtitle.source)) {
+        flags |= IOFlags.NETWORK
+        ext = urlUtils.parse(externalSubtitle.source).file.split('.').pop()
+        ret = await AVPlayer.IOThread.registerTask
+          .transfer(ioloader2DemuxerChannel.port1)
+          .invoke({
+            type: IOType.Fetch,
+            info: {
+              url: externalSubtitle.source
+            },
+            range: {
+              from: -1,
+              to: -1
+            },
+            taskId: taskId,
+            options: {
+              isLive: this.isLive_
+            },
+            rightPort: ioloader2DemuxerChannel.port1,
+            stats: addressof(this.GlobalData.stats)
+          })
       }
-      else if (this.subtitleRender) {
-        await AVPlayer.DemuxerThread.connectStreamTask.transfer(this.subtitleRender.getDemuxerPort(taskId))
-          .invoke(taskId, stream.index, this.subtitleRender.getDemuxerPort(taskId))
+      else {
+        ext = externalSubtitle.source.name.split('.').pop()
+        ret = await AVPlayer.IOThread.registerTask
+          .transfer(ioloader2DemuxerChannel.port1)
+          .invoke({
+            type: IOType.File,
+            info: {
+              file: externalSubtitle.source
+            },
+            range: {
+              from: -1,
+              to: -1
+            },
+            taskId: taskId,
+            options: {
+              isLive: this.isLive_
+            },
+            rightPort: ioloader2DemuxerChannel.port1,
+            stats: addressof(this.GlobalData.stats)
+          })
+      }
+
+      if (ret < 0) {
+        logger.fatal(`register io task failed, ret: ${ret}, taskId: ${this.taskId}`)
+      }
+
+      await AVPlayer.DemuxerThread.registerTask.transfer(ioloader2DemuxerChannel.port2)
+        .invoke({
+          taskId: taskId,
+          leftPort: ioloader2DemuxerChannel.port2,
+          format: Ext2Format[ext],
+          stats: nullptr,
+          isLive: false,
+          flags,
+          avpacketList: addressof(this.GlobalData.avpacketList),
+          avpacketListMutex: addressof(this.GlobalData.avpacketListMutex)
+        })
+
+      ret = await AVPlayer.DemuxerThread.openStream(taskId)
+      if (ret < 0) {
+        logger.fatal(`open external subtitle failed, ret: ${ret}, taskId: ${taskId}`)
+      }
+      let formatContext = await AVPlayer.DemuxerThread.analyzeStreams(taskId)
+      if (is.number(formatContext)) {
+        logger.fatal(`analyze stream failed, ret: ${formatContext}`)
+        return
+      }
+      else if (!formatContext.streams.length) {
+        logger.fatal('not found any stream')
+      }
+
+      signal?.throwIfAborted()
+      deadline?.throwIfAborted()
+      stopDeadline?.()
+
+      const stream = formatContext.streams[0]
+
+      this.formatContext.streams.push(stream)
+
+      externalSubtitleTask.streamId = stream.id
+
+      if (externalSubtitle.lang) {
+        stream.metadata[AVStreamMetadataKey.LANGUAGE] = externalSubtitle.lang
+      }
+      if (externalSubtitle.title) {
+        stream.metadata[AVStreamMetadataKey.TITLE] = externalSubtitle.title
+      }
+
+      const handleStatus = this.status === AVPlayerStatus.PAUSED
+        || this.status === AVPlayerStatus.PLAYED
+        || this.status === AVPlayerStatus.SEEKING
+        || this.status === AVPlayerStatus.CHANGING
+
+      if (handleStatus) {
+        await AVPlayer.DemuxerThread.seek(taskId, this.currentTime, AVSeekFlags.FRAME)
+      }
+
+      if (defined(ENABLE_SUBTITLE_RENDER)) {
+        if (handleStatus && !this.subtitleRender) {
+          await this.createSubtitleRender(stream, taskId)
+          this.subtitleRender.start()
+        }
+        else if (this.subtitleRender) {
+          await AVPlayer.DemuxerThread.connectStreamTask.transfer(this.subtitleRender.getDemuxerPort(taskId))
+            .invoke(taskId, stream.index, this.subtitleRender.getDemuxerPort(taskId))
+        }
+      }
+
+      await AVPlayer.DemuxerThread.startDemux(taskId, false, 10)
+      this.externalSubtitleTasks.push(externalSubtitleTask)
+
+      this.fire(eventType.STREAM_UPDATE)
+
+      return 0
+    }
+    finally {
+      stopDeadline?.()
+      if (!this.externalSubtitleTasks.includes(externalSubtitleTask)) {
+        if (externalSubtitleTask.streamId !== -1) {
+          this.formatContext.streams = this.formatContext.streams.filter((stream) => stream.id !== externalSubtitleTask.streamId)
+        }
+        this.removeFetchAbortListeners.get(taskId)?.()
+        this.removeFetchAbortListeners.delete(taskId)
+        await AVPlayer.DemuxerThread.unregisterTask(taskId)
+        await AVPlayer.IOThread.unregisterTask(taskId)
       }
     }
-
-    await AVPlayer.DemuxerThread.startDemux(taskId, false, 10)
-    this.externalSubtitleTasks.push(externalSubtitleTask)
-
-    this.fire(eventType.STREAM_UPDATE)
-
-    return 0
   }
 
   /**
@@ -1633,7 +1673,11 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
     if (is.string(source)) {
       flags |= IOFlags.NETWORK
-      let { info, type, ext } = await analyzeUrlIOLoader(source, options.ext, options.http)
+      let { info, type, ext } = await analyzeUrlIOLoader(source, options.ext, options.http, options.signal)
+      options.signal?.throwIfAborted()
+      if (type === IOType.Fetch) {
+        this.watchFetchAbort(this.taskId, options.signal)
+      }
       this.ext = ext
 
       // 注册一个 url io 任务
@@ -3375,6 +3419,8 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
     this.changingStreamPending.length = 0
 
+    this.removeFetchAbortListeners.forEach((remove) => remove())
+    this.removeFetchAbortListeners.clear()
     this.status = AVPlayerStatus.STOPPED
 
     resolve()
