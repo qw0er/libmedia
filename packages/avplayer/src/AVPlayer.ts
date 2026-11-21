@@ -325,7 +325,7 @@ export interface AVPlayerOptions {
   /**
    * 自定义查找播放流回调
    */
-  findBestStream?: (streams: AVStreamInterface[], mediaType: AVMediaType) => AVStreamInterface
+  findBestStream?: (streams: AVStreamInterface[], mediaType: AVMediaType) => AVStreamInterface | undefined
   /**
    * 配置 audioWorklet 的缓冲区大小，以 128 采样为单位
    * 某些机器上 audioWorklet 线程与其他线程通信延迟较大会导致音频播放卡顿，此时可以调大这个
@@ -796,8 +796,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
    * @hidden
    */
   private findBestStream(streams: AVStreamInterface[], mediaType: AVMediaType, isMSE: boolean = false) {
-    if (this.options.findBestStream) {
-      return this.options.findBestStream(streams, mediaType)
+    const preferred = this.options.findBestStream?.(streams, mediaType)
+    if (preferred) {
+      return preferred
     }
     const ss = streams.filter((stream) => {
       return stream.codecpar.codecType === mediaType
