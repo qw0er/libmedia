@@ -245,6 +245,8 @@ export interface DRMSystemOptions {
   ) => Promise<BufferSource>
 }
 
+type WasmSource = string | ArrayBuffer | WebAssemblyResource | undefined
+
 export interface AVPlayerOptions {
   /**
    * dom 挂载元素
@@ -266,7 +268,14 @@ export interface AVPlayerOptions {
    * @param mediaType 
    * @returns 
    */
-  getWasm?: (type: 'decoder' | 'resampler' | 'stretchpitcher', codecId?: AVCodecID, mediaType?: AVMediaType) => string | ArrayBuffer | WebAssemblyResource
+  getWasm?: (
+    type: 'decoder' | 'resampler' | 'stretchpitcher',
+    codecId?: AVCodecID,
+    mediaType?: AVMediaType,
+    path?: string
+  ) => WasmSource | Promise<WasmSource>
+  /** Same-origin modules for the message-port and shared-memory audio worklets. */
+  audioWorkletUrls?: { messagePort: string, sharedMemory: string }
   /**
    * 是否是直播（已弃用，请在 load 方法中传递参数）
    * @deprecated
@@ -1349,7 +1358,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
 
     const wasmUrl = this.options.getWasm
-      ? this.options.getWasm(type, codecId, mediaType)
+      ? await this.options.getWasm(type, codecId, mediaType, getWasmUrl('', type, codecId))
       : getWasmUrl(
         this.options.wasmBaseUrl ?? `https://cdn.jsdelivr.net/gh/zhaohappy/libmedia@${defined(VERSION).split('-')[0].replace(/^[v|n]/, '')}/dist`,
         type,
@@ -2352,7 +2361,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     if (audioStream && options.audio) {
       this.fire(eventType.PROGRESS, [AVPlayerProgress.LOAD_AUDIO_DECODER, audioStream])
       this.selectedAudioStream = audioStream
-      await AVPlayer.startAudioPipeline(this.options.enableWorker)
+      await AVPlayer.startAudioPipeline(this.options.enableWorker, this.options.audioWorkletUrls)
 
       if (AVPlayer.audioContext.state === 'suspended'
         // @ts-ignore
@@ -4630,7 +4639,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     })
   }
 
-  static async startAudioContext() {
+  static async startAudioContext(workletUrls?: AVPlayerOptions['audioWorkletUrls']) {
     if (!AVPlayer.audioContext) {
       AVPlayer.audioContext = new (AudioContext || webkitAudioContext)()
     }
@@ -4642,22 +4651,23 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     })
 
     if (support.audioWorklet) {
-      if (defined(ENV_WEBPACK) && !defined(ENV_CSP)) {
+      const sharedMemory = defined(ENABLE_THREADS)
+        && cheapConfig.USE_THREADS
+        && (!browser.safari || browser.checkVersion(browser.version, '16.1', true))
+        && (!os.ios || browser.checkVersion(os.version, '16.1', true))
+      if (workletUrls) {
+        await AVPlayer.audioContext.audioWorklet.addModule(sharedMemory ? workletUrls.sharedMemory : workletUrls.messagePort)
+      }
+      else if (defined(ENV_WEBPACK) && !defined(ENV_CSP)) {
         await registerProcessor(
           AVPlayer.audioContext,
-          defined(ENABLE_THREADS)
-          && cheapConfig.USE_THREADS
-          && (!browser.safari || browser.checkVersion(browser.version, '16.1', true))
-          && (!os.ios || browser.checkVersion(os.version, '16.1', true))
+          sharedMemory
             ? require.resolve('../../avrender/src/pcm/AudioSourceWorkletProcessor2')
             : require.resolve('../../avrender/src/pcm/AudioSourceWorkletProcessor')
         )
       }
       else {
-        await AVPlayer.audioContext.audioWorklet.addModule(defined(ENABLE_THREADS)
-          && cheapConfig.USE_THREADS
-          && (!browser.safari || browser.checkVersion(browser.version, '16.1', true))
-          && (!os.ios || browser.checkVersion(os.version, '16.1', true))
+        await AVPlayer.audioContext.audioWorklet.addModule(sharedMemory
           ? new URL('../../avrender/dist/AudioSourceWorkletProcessor2Worklet.js', import.meta.url)
           : new URL('../../avrender/dist/AudioSourceWorkletProcessorWorklet.js', import.meta.url))
       }
@@ -4667,14 +4677,13 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   /**
    * @hidden
    */
-  static async startAudioPipeline(enableWorker: boolean = true) {
+  static async startAudioPipeline(enableWorker: boolean = true, workletUrls?: AVPlayerOptions['audioWorkletUrls']) {
     if (AVPlayer.AudioThreadReady) {
       return AVPlayer.AudioThreadReady
     }
 
-    return AVPlayer.AudioThreadReady = new Promise(async (resolve) => {
-
-      await AVPlayer.startAudioContext()
+    return AVPlayer.AudioThreadReady = (async () => {
+      await AVPlayer.startAudioContext(workletUrls)
 
       if (cheapConfig.USE_THREADS || !support.worker || !enableWorker || !defined(ENABLE_WORKER_PROXY)) {
         AVPlayer.AudioDecoderThread = await createThreadFromClass(AudioDecodePipeline, {
@@ -4694,8 +4703,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         AVPlayer.AudioDecoderThread = AVPlayer.AudioPipelineProxy.AudioDecodePipeline as Thread<AudioDecodePipeline>
         AVPlayer.AudioRenderThread = AVPlayer.AudioPipelineProxy.AudioRenderPipeline as Thread<AudioRenderPipeline>
       }
-      resolve()
-    })
+    })()
   }
 
   /**
