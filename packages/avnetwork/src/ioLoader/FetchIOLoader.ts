@@ -71,6 +71,7 @@ export default class FetchIOLoader extends IOLoader {
   private abortSleep_: Sleep
 
   private aborted: boolean
+  private fetchCancelled = false
 
   private bandwidth: number
 
@@ -112,7 +113,7 @@ export default class FetchIOLoader extends IOLoader {
 
     try {
       const res = await fetch(this.info.url, params)
-      if (this.aborted) {
+      if (this.fetchCancelled || this.aborted) {
         return IOError.ABORT
       }
       if (res.ok && (res.status >= 200 && res.status <= 299)) {
@@ -137,7 +138,7 @@ export default class FetchIOLoader extends IOLoader {
       }
     }
     catch (error) {
-      if (this.aborted) {
+      if (this.fetchCancelled || this.aborted) {
         return IOError.ABORT
       }
     }
@@ -169,6 +170,9 @@ export default class FetchIOLoader extends IOLoader {
     this.retryCount = 0
     this.buffers = []
     this.supportRange = true
+    if (this.fetchCancelled) {
+      return IOError.ABORT
+    }
     this.aborted = false
     this.bandwidth = 0
 
@@ -189,7 +193,7 @@ export default class FetchIOLoader extends IOLoader {
           range: 'bytes=0-1'
         })
       }
-      if (this.aborted || totalSize === IOError.ABORT) {
+      if (this.fetchCancelled || this.aborted || totalSize === IOError.ABORT) {
         return IOError.ABORT
       }
       if (totalSize <= 2) {
@@ -319,7 +323,7 @@ export default class FetchIOLoader extends IOLoader {
     try {
       const start = getTimestamp()
       const res = await fetch(this.info.url, params)
-      if (this.aborted) {
+      if (this.fetchCancelled || this.aborted) {
         await res.body?.cancel().catch(() => {})
         return
       }
@@ -364,7 +368,7 @@ export default class FetchIOLoader extends IOLoader {
       }
     }
     catch (error) {
-      if (this.aborted) {
+      if (this.fetchCancelled || this.aborted) {
         return
       }
       if (this.retryCount < this.options.retryCount && (!this.options.isLive || !this.receivedLength)) {
@@ -374,7 +378,7 @@ export default class FetchIOLoader extends IOLoader {
         this.abortSleep_ = new Sleep(this.options.retryInterval)
         await this.abortSleep_
         this.abortSleep_ = null
-        if (this.aborted) {
+        if (this.fetchCancelled || this.aborted) {
           return
         }
         return this.openReader(resuming)
@@ -387,7 +391,7 @@ export default class FetchIOLoader extends IOLoader {
   }
 
   private canRetryStream() {
-    if (this.aborted) {
+    if (this.fetchCancelled || this.aborted) {
       return false
     }
     if (this.retryCount >= this.options.retryCount) {
@@ -415,7 +419,7 @@ export default class FetchIOLoader extends IOLoader {
       return false
     }
     await this.resetReader()
-    if (this.aborted) {
+    if (this.fetchCancelled || this.aborted) {
       return false
     }
     this.retryCount++
@@ -423,7 +427,7 @@ export default class FetchIOLoader extends IOLoader {
     this.abortSleep_ = new Sleep(this.options.retryInterval)
     await this.abortSleep_
     this.abortSleep_ = null
-    if (this.aborted) {
+    if (this.fetchCancelled || this.aborted) {
       return false
     }
     this.startBytes = this.range.from + this.receivedLength
@@ -433,7 +437,7 @@ export default class FetchIOLoader extends IOLoader {
 
   private async readInterval(buffer: Uint8ArrayInterface, preLen: int32 = 0, resuming = false): Promise<number> {
 
-    if (this.aborted) {
+    if (this.fetchCancelled || this.aborted) {
       return IOError.END
     }
     if (this.status === IOLoaderStatus.ERROR) {
@@ -464,7 +468,7 @@ export default class FetchIOLoader extends IOLoader {
 
     if (!this.reader) {
       await this.openReader(resuming)
-      if (this.aborted) {
+      if (this.fetchCancelled || this.aborted) {
         return IOError.END
       }
       if (!this.reader) {
@@ -484,7 +488,7 @@ export default class FetchIOLoader extends IOLoader {
       result = { done: true, value: undefined }
     }
 
-    if (this.aborted) {
+    if (this.fetchCancelled || this.aborted) {
       return IOError.END
     }
     const { value, done } = result
@@ -494,7 +498,7 @@ export default class FetchIOLoader extends IOLoader {
         if (await this.retryStreamRead()) {
           return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen, true)
         }
-        if (this.aborted) {
+        if (this.fetchCancelled || this.aborted) {
           return IOError.END
         }
         await this.resetReader()
@@ -551,6 +555,9 @@ export default class FetchIOLoader extends IOLoader {
     }
 
     await this.abort()
+    if (this.fetchCancelled) {
+      return IOError.ABORT
+    }
     this.aborted = false
     this.receivedLength = Number(pos) - this.range.from
     this.startBytes = Number(pos)
@@ -571,6 +578,12 @@ export default class FetchIOLoader extends IOLoader {
       return 0n
     }
     return static_cast<int64>(this.contentLength || 0)
+  }
+
+  public cancelFetch() {
+    this.fetchCancelled = true
+    this.abortSleep()
+    this.abortController?.abort()
   }
 
   public abortSleep() {
