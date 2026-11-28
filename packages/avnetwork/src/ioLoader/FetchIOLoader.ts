@@ -83,67 +83,80 @@ export default class FetchIOLoader extends IOLoader {
   }
 
   private async getTotalSize(method: string, headers: Data = {}) {
-    if (this.fetchCancelled) {
+    if (this.fetchCancelled || this.aborted) {
       return 0
     }
-    const params: RequestInit = {
-      method: method,
-      headers: {},
-      mode: 'cors',
-      cache: 'default',
-      referrerPolicy: 'no-referrer-when-downgrade'
-    }
-    if (this.info.httpOptions?.headers) {
-      object.each(this.info.httpOptions.headers, (value, key) => {
+    const maxAttempts = Math.min(2, this.options.retryCount) + 1
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (this.fetchCancelled || this.aborted) {
+        return 0
+      }
+      const params: RequestInit = {
+        method: method,
+        headers: {},
+        mode: 'cors',
+        cache: 'default',
+        referrerPolicy: 'no-referrer-when-downgrade'
+      }
+      if (this.info.httpOptions?.headers) {
+        object.each(this.info.httpOptions.headers, (value, key) => {
+          params.headers[key] = value
+        })
+      }
+
+      object.each(headers, (value, key) => {
         params.headers[key] = value
       })
-    }
 
-    object.each(headers, (value, key) => {
-      params.headers[key] = value
-    })
+      if (this.info.httpOptions?.credentials) {
+        params.credentials = this.info.httpOptions.credentials
+      }
 
-    if (this.info.httpOptions?.credentials) {
-      params.credentials = this.info.httpOptions.credentials
-    }
+      if (this.info.httpOptions?.referrerPolicy) {
+        params.referrerPolicy = this.info.httpOptions.referrerPolicy
+      }
+      if (typeof AbortController === 'function') {
+        this.abortController = new AbortController()
+        params.signal = this.abortController.signal
+      }
 
-    if (this.info.httpOptions?.referrerPolicy) {
-      params.referrerPolicy = this.info.httpOptions.referrerPolicy
-    }
-    if (typeof AbortController === 'function') {
-      this.abortController = new AbortController()
-      params.signal = this.abortController.signal
-    }
-
-    try {
-      const res = await fetch(this.info.url, params)
-      if (res.ok && (res.status >= 200 && res.status <= 299)) {
+      try {
+        const res = await fetch(this.info.url, params)
         if (this.abortController) {
           this.abortController.abort()
           this.abortController = null
         }
+        if (res.ok && (res.status >= 200 && res.status <= 299)) {
+          const acceptRanges = res.headers.get('Accept-Ranges')
+          if (acceptRanges) {
+            if (acceptRanges.indexOf('bytes') === -1) {
+              this.supportRange = false
+            }
+          }
 
-        const acceptRanges = res.headers.get('Accept-Ranges')
-        if (acceptRanges) {
-          if (acceptRanges.indexOf('bytes') === -1) {
-            this.supportRange = false
+          const contentRange = res.headers.get('Content-Range')
+          if (contentRange) {
+            const size = contentRange.split('/')[1]
+            if (size) {
+              return parseInt(size)
+            }
+          }
+          const lengthHeader = res.headers.get('X-Content-Length') || res.headers.get('Content-Length')
+          if (lengthHeader != null) {
+            return parseInt(lengthHeader)
           }
         }
-
-        const contentRange = res.headers.get('Content-Range')
-        if (contentRange) {
-          const size = contentRange.split('/')[1]
-          if (size) {
-            return parseInt(size)
-          }
+        return 0
+      }
+      catch (error) {
+        if (this.fetchCancelled || this.aborted || attempt + 1 >= maxAttempts) {
+          return 0
         }
-        const lengthHeader = res.headers.get('X-Content-Length') || res.headers.get('Content-Length')
-        if (lengthHeader != null) {
-          return parseInt(lengthHeader)
-        }
+        this.abortSleep_ = new Sleep(this.options.retryInterval)
+        await this.abortSleep_
+        this.abortSleep_ = null
       }
     }
-    catch (error) {}
     return 0
   }
 
@@ -161,6 +174,7 @@ export default class FetchIOLoader extends IOLoader {
 
     this.range.from = Math.max(this.range.from, 0)
 
+    this.contentLength = undefined
     this.startBytes = 0
     this.endBytes = -1
     this.eofIndex = -1
@@ -183,7 +197,7 @@ export default class FetchIOLoader extends IOLoader {
     if (!this.options.isLive && !this.options.disableSegment) {
       let totalSize = await this.getTotalSize('HEAD')
       if (!totalSize) {
-        totalSize = await this.getTotalSize('Get', {
+        totalSize = await this.getTotalSize('GET', {
           range: 'bytes=0-1'
         })
       }
