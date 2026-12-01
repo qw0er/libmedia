@@ -976,7 +976,8 @@ export async function parseEbmlSyntax<T extends Record<string, any>>(
   size: int64,
   syntax: Partial<Record<EBMLId, EbmlSyntax<T>>>,
   ebml: Partial<T> = {},
-  stopId: EBMLId[] = []
+  stopId: EBMLId[] = [],
+  readBlock?: (length: int64) => Promise<Uint8Array | null>
 ) {
   await parseEbml(formatContext, size, async (id, length) => {
     if (syntax[id]) {
@@ -1020,12 +1021,14 @@ export async function parseEbmlSyntax<T extends Record<string, any>>(
           value = {
             pos: formatContext.ioReader.getPos(),
             size: length,
-            data: (length < MAX_ATTACHMENT_READ_SIZE) ? await formatContext.ioReader.readBuffer(static_cast<int32>(length)) : null
+            data: readBlock && (id === EBMLId.SIMPLE_BLOCK || id === EBMLId.BLOCK)
+              ? await readBlock(length)
+              : (length < MAX_ATTACHMENT_READ_SIZE) ? await formatContext.ioReader.readBuffer(static_cast<int32>(length)) : null
           }
           break
         case EbmlType.OBJECT: {
           if (item.child) {
-            value = await parseEbmlSyntax(formatContext, length, item.child) as any
+            value = await parseEbmlSyntax(formatContext, length, item.child, {}, [], readBlock) as any
           }
           else {
             value = {}

@@ -28,6 +28,7 @@ import {
   errorType,
   type AVPacketPool,
   type AVPacketRef,
+  type AVPacketSerialize,
   AVPacketPoolImpl,
   AVFormat,
   IOFlags,
@@ -49,6 +50,7 @@ import {
   getAVPacketSideData,
   refAVPacket,
   serializeAVPacket,
+  unserializeAVPacket,
   analyzeAVFormat
 } from '@libmedia/avutil'
 
@@ -112,6 +114,7 @@ import type { IH264FormatOptions } from '@libmedia/avformat/IH264Format'
 import type { IHevcFormatOptions } from '@libmedia/avformat/IHevcFormat'
 import type { IVvcFormatOptions } from '@libmedia/avformat/IVvcFormat'
 import type { IAviFormatOptions } from '@libmedia/avformat/IAviFormat'
+import type IMatroskaFormat from '@libmedia/avformat/IMatroskaFormat'
 
 import type { TaskOptions } from './Pipeline'
 import Pipeline from './Pipeline'
@@ -145,6 +148,8 @@ type SelfTask = DemuxTaskOptions & {
 
   cacheAVPackets: Map<number, pointer<AVPacketRef>[]>
   pendingAVPackets: Map<number, pointer<AVPacketRef>[]>
+  seekSubtitles?: Map<number, AVPacketSerialize[]>
+  recoveringSubtitles?: Promise<AVPacketSerialize[]>
   cacheRequests: Map<number, RpcMessage>
   streamIndexFlush: Map<number, boolean>
 
@@ -752,7 +757,24 @@ export default class DemuxPipeline extends Pipeline {
       ipcPort.streamIndex = streamIndex
       ipcPort.on(REQUEST, async (request: RpcMessage) => {
         switch (request.method) {
+          case 'cancelPull': {
+            const pending = task.cacheRequests.get(ipcPort.streamIndex)
+            if (pending) {
+              task.cacheRequests.delete(ipcPort.streamIndex)
+              ipcPort.reply(pending, IOError.END)
+            }
+            ipcPort.reply(request)
+            break
+          }
           case 'pull': {
+            // Keep the restored cues ahead of ordinary packets, whose queue
+            // may drop older entries during A/V buffering.
+            const restored = task.seekSubtitles?.get(ipcPort.streamIndex)?.shift()
+            if (restored) {
+              const packet = unserializeAVPacket(restored, task.avpacketPool.alloc()) as pointer<AVPacketRef>
+              this.replyAVPacket(task, ipcPort, request, packet)
+              break
+            }
             const cacheAVPackets = task.cacheAVPackets.get(ipcPort.streamIndex)
             if (cacheAVPackets.length) {
               const avpacket = cacheAVPackets.shift()
@@ -1062,6 +1084,7 @@ export default class DemuxPipeline extends Pipeline {
       if (task.loop) {
         task.loop.destroy()
       }
+
       task.loop = new LoopTask(async () => {
         if (!isLive) {
           let canDo = false
@@ -1128,9 +1151,34 @@ export default class DemuxPipeline extends Pipeline {
     }
   }
 
-  public async seek(taskId: string, timestamp: int64, flags: int32, streamIndex: int32 = -1): Promise<int64> {
+  private queueSeekSubtitles(task: SelfTask, packets: AVPacketSerialize[]) {
+    const queues = new Map<number, AVPacketSerialize[]>()
+    for (const packet of packets) {
+      let queue = queues.get(packet.streamIndex)
+      if (!queue) {
+        queue = []
+        queues.set(packet.streamIndex, queue)
+      }
+      queue.push(packet)
+    }
+    task.seekSubtitles = queues
+  }
+
+  private recoverSeekSubtitles(task: SelfTask, matroska: IMatroskaFormat, timestamp: int64, streams?: Set<number>) {
+    task.recoveringSubtitles = matroska.getSeekSubtitlePackets(task.formatContext, timestamp, streams)
+      .finally(() => {
+        task.recoveringSubtitles = undefined
+      })
+    return task.recoveringSubtitles
+  }
+
+  public async seek(taskId: string, timestamp: int64, flags: int32, streamIndex: int32 = -1, subtitleDelay?: int64): Promise<int64> {
     const task = this.tasks.get(taskId)
     if (task) {
+      const matroska = defined(ENABLE_DEMUXER_MATROSKA) && subtitleDelay !== undefined
+        && task.formatContext.iformat.type === AVFormat.MATROSKA
+        ? task.formatContext.iformat as IMatroskaFormat
+        : undefined
       if (task.loop) {
         await task.loop.stopBeforeNextTick()
         let ret: int32 | int64 = await demux.seek(task.formatContext, streamIndex, timestamp, flags)
@@ -1151,6 +1199,7 @@ export default class DemuxPipeline extends Pipeline {
 
           task.cacheAVPackets.forEach(resetList)
           task.pendingAVPackets.forEach(resetList)
+          task.seekSubtitles = undefined
 
           if (task.stats !== nullptr) {
             // 判断当前 task 处理的 stream 来重置
@@ -1177,6 +1226,7 @@ export default class DemuxPipeline extends Pipeline {
           }
 
           if (ret >= 0) {
+            const landed = avRescaleQ2(bigint.max(avpacket.pts, 0n), addressof(avpacket.timeBase), AV_MILLI_TIME_BASE_Q)
             task.demuxEnded = false
             const streamIndex = avpacket.streamIndex
             task.cacheAVPackets.get(streamIndex).push(avpacket)
@@ -1189,9 +1239,17 @@ export default class DemuxPipeline extends Pipeline {
                 task.stats.videoPacketQueueLength++
               }
             }
+            if (matroska) {
+              const streams = new Set([...task.cacheAVPackets.keys(), ...task.pendingAVPackets.keys()])
+              const packets = await this.recoverSeekSubtitles(task, matroska, bigint.max(landed, timestamp) - subtitleDelay, streams)
+              if (task.ioReader.flags & IOFlags.ABORT) {
+                return static_cast<int64>(IOError.ABORT)
+              }
+              this.queueSeekSubtitles(task, packets)
+            }
             this.doAttachedPicture(task)
             task.loop.start()
-            return avRescaleQ2(bigint.max(avpacket.pts, 0n), addressof(avpacket.timeBase), AV_MILLI_TIME_BASE_Q)
+            return landed
           }
           else {
 
@@ -1215,6 +1273,13 @@ export default class DemuxPipeline extends Pipeline {
         if (ret < 0) {
           return ret
         }
+        const packets = matroska
+          ? await this.recoverSeekSubtitles(task, matroska, timestamp - subtitleDelay)
+          : []
+        if (task.ioReader.flags & IOFlags.ABORT) {
+          return static_cast<int64>(IOError.ABORT)
+        }
+        this.queueSeekSubtitles(task, packets)
         return timestamp
       }
     }
@@ -1367,9 +1432,13 @@ export default class DemuxPipeline extends Pipeline {
   public async unregisterTask(taskId: string): Promise<void> {
     const task = this.tasks.get(taskId)
     if (task) {
+      if (task.recoveringSubtitles) {
+        task.ioReader.flags |= IOFlags.ABORT
+      }
       if (task.ioReader && (task.ioReader.flags & IOFlags.NETWORK)) {
         task.ioReader.abort()
       }
+      await task.recoveringSubtitles?.catch(() => {})
       if (task.loop) {
         await task.loop.stopBeforeNextTick()
         task.loop.destroy()

@@ -443,6 +443,17 @@ export default class SubtitleRender {
     this.loop.stop()
   }
 
+  public async beforeSeek(taskId: string) {
+    if (this.currentPort !== taskId) {
+      return false
+    }
+    this.pause()
+    // A pull can wait indefinitely between sparse cues. Drain it before the
+    // demuxer queues packets from the new position.
+    await this.leftPorts.get(taskId).request('cancelPull')
+    return true
+  }
+
   public reset() {
     this.queue.length = 0
     this.render.clearAll()

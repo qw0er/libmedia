@@ -47,10 +47,14 @@ import {
   AVMediaType,
   AVCodecID,
   type AVPacket,
+  type AVPacketSerialize,
   type AVStream,
   avMalloc,
   avFree,
   createAVPacket,
+  destroyAVPacket,
+  serializeAVPacket,
+  unrefAVPacket,
   getAVPacketData,
   addAVPacketData,
   addAVPacketSideData,
@@ -123,6 +127,16 @@ export default class IMatroskaFormat extends IFormat {
   private context: MatroskaContext
 
   private blockReader: BufferReader
+
+  private subtitleStreams = new Set<number>()
+
+  private subtitlePackets: AVPacketSerialize[] = []
+
+  private subtitleIndexPosition = -1n
+
+  private subtitleIndexTimeCode = 0n
+
+  private seekClusterPosition = -1n
 
   constructor() {
     super()
@@ -729,6 +743,22 @@ export default class IMatroskaFormat extends IFormat {
 
     this.analyzeStreams(formatContext)
 
+    if (!this.context.isLive && (formatContext.ioReader.flags & IOFlags.SEEKABLE)) {
+      for (const stream of formatContext.streams) {
+        switch (stream.codecpar.codecId) {
+          case AVCodecID.AV_CODEC_ID_ASS:
+          case AVCodecID.AV_CODEC_ID_SSA:
+          case AVCodecID.AV_CODEC_ID_SUBRIP:
+          case AVCodecID.AV_CODEC_ID_TEXT:
+          case AVCodecID.AV_CODEC_ID_WEBVTT:
+            this.subtitleStreams.add(stream.index)
+        }
+      }
+      if (this.subtitleStreams.size) {
+        this.subtitleIndexPosition = this.context.firstCluster
+      }
+    }
+
     return 0
   }
 
@@ -803,9 +833,18 @@ export default class IMatroskaFormat extends IFormat {
     addAVPacketData(avpacket, data, buffer.length)
   }
 
-  private async parseBlock(formatContext: AVIFormatContext, packet: pointer<AVPacket>) {
+  private clearBlock() {
+    this.context.currentCluster.block = { pos: -1n, size: -1n }
+    this.context.currentCluster.blockGroup = { block: null }
+  }
 
-    const buffer = this.context.currentCluster.block?.data || this.context.currentCluster.blockGroup.block.data
+  private async parseBlock(formatContext: AVIFormatContext, packet: pointer<AVPacket>, indexSubtitles: boolean) {
+
+    const buffer = this.context.currentCluster.block?.data || this.context.currentCluster.blockGroup.block?.data
+    if (!buffer) {
+      this.clearBlock()
+      return errorType.EAGAIN
+    }
     let basePos = this.context.currentCluster.block?.pos
     if (basePos < 0) {
       basePos = this.context.currentCluster.blockGroup.block.pos
@@ -843,9 +882,11 @@ export default class IMatroskaFormat extends IFormat {
 
     if (!stream) {
       logger.error(`invalid track number ${trackNumber}`)
+      this.clearBlock()
       return errorType.EAGAIN
     }
 
+    const isTextSubtitle = this.subtitleStreams.has(stream.index)
     const timestamp = this.blockReader.readInt16()
     const flags = this.blockReader.readUint8()
     if (isKey === -1) {
@@ -1001,6 +1042,10 @@ export default class IMatroskaFormat extends IFormat {
         this.processAss(avpacket, stream)
       }
 
+      if (indexSubtitles && isTextSubtitle && duration > 0n) {
+        this.subtitlePackets.push(serializeAVPacket(avpacket))
+      }
+
       if (i !== 0) {
         formatContext.interval.packetBuffer.push(avpacket)
       }
@@ -1010,13 +1055,7 @@ export default class IMatroskaFormat extends IFormat {
       }
     }
 
-    this.context.currentCluster.block = {
-      pos: -1n,
-      size: -1n
-    }
-    this.context.currentCluster.blockGroup = {
-      block: null
-    }
+    this.clearBlock()
 
     return 0
   }
@@ -1045,97 +1084,108 @@ export default class IMatroskaFormat extends IFormat {
     }
   }
 
-  private async readAVPacket_(formatContext: AVIFormatContext, avpacket: pointer<AVPacket>): Promise<number> {
+  private async readAVPacket_(
+    formatContext: AVIFormatContext,
+    avpacket: pointer<AVPacket>,
+    indexSubtitles: boolean,
+    scanUntil?: int64
+  ): Promise<number> {
 
-    const now = formatContext.ioReader.getPos()
-    const id = await readEbmlId(formatContext, this.context.header.maxIdLength)
-
-    if (id === errorType.DATA_INVALID) {
-      await this.syncTopLevelElement(formatContext)
-      return this.readAVPacket_(formatContext, avpacket)
-    }
-
-    const length = await readVInt64(formatContext.ioReader, this.context.header.maxSizeLength)
-
-    if (length === static_cast<int64>(errorType.DATA_INVALID)) {
-      await this.syncTopLevelElement(formatContext)
-      return this.readAVPacket_(formatContext, avpacket)
-    }
-
-    if (id === EBMLId.CLUSTER) {
-      this.context.currentCluster.pos = now
-      this.context.currentCluster.timeCode = 0n
-      await parseEbmlSyntax(
-        formatContext,
-        length,
-        EbmlSyntaxCluster,
-        this.context.currentCluster,
-        [EBMLId.SIMPLE_BLOCK, EBMLId.BLOCK_GROUP]
-      )
-      if (!this.context.isLive) {
-        this.addClusterIndex({
-          time: this.context.currentCluster.timeCode,
-          pos: now
-        })
+    const reader = formatContext.ioReader
+    const readBlock = scanUntil === undefined ? undefined : async (length: int64) => {
+      const position = reader.getPos()
+      const track = static_cast<uint32>(await readVInt64(reader, 8))
+      const stream = findStreamByTrackNumber(formatContext.streams, track)
+      if (stream && this.subtitleStreams.has(stream.index)) {
+        await reader.seek(position)
+        return reader.readBuffer(static_cast<int32>(length))
       }
-      let ret = await this.parseBlock(formatContext, avpacket)
-      if (ret === errorType.EAGAIN) {
-        return this.readAVPacket_(formatContext, avpacket)
+      const remaining = position + length - reader.getPos()
+      if (remaining < 0n) {
+        throw new Error('Invalid Matroska block length')
       }
-      else if (ret < 0) {
+      await reader.skip(static_cast<int32>(remaining))
+      return null
+    }
+    while (scanUntil === undefined || reader.getPos() < scanUntil) {
+      if (reader.flags & IOFlags.ABORT) {
+        return IOError.ABORT
+      }
+      const now = reader.getPos()
+      const id = await readEbmlId(formatContext, this.context.header.maxIdLength)
+      if (id === errorType.DATA_INVALID) {
+        await this.syncTopLevelElement(formatContext)
+        continue
+      }
+
+      const length = await readVInt64(reader, this.context.header.maxSizeLength)
+      if (length === static_cast<int64>(errorType.DATA_INVALID)) {
+        await this.syncTopLevelElement(formatContext)
+        continue
+      }
+
+      if (id === EBMLId.CLUSTER) {
+        this.context.currentCluster.pos = now
+        this.context.currentCluster.timeCode = 0n
+        await parseEbmlSyntax(
+          formatContext,
+          length,
+          EbmlSyntaxCluster,
+          this.context.currentCluster,
+          [EBMLId.SIMPLE_BLOCK, EBMLId.BLOCK_GROUP],
+          readBlock
+        )
+        if (!this.context.isLive) {
+          this.addClusterIndex({
+            time: this.context.currentCluster.timeCode,
+            pos: now
+          })
+        }
+      }
+      else if (id === EBMLId.SIMPLE_BLOCK) {
+        this.context.currentCluster.block = {
+          pos: reader.getPos(),
+          size: length,
+          data: readBlock ? await readBlock(length) : await reader.readBuffer(static_cast<int32>(length))
+        }
+      }
+      else if (id === EBMLId.BLOCK_GROUP) {
+        await parseEbmlSyntax(formatContext, length, EbmlSyntaxBlockGroup, this.context.currentCluster.blockGroup, [], readBlock)
+      }
+      else if (id === EBMLId.CUES
+        || id === EBMLId.TAGS
+        || id === EBMLId.ATTACHMENTS
+        || id === EBMLId.CHAPTERS
+        || id === EBMLId.INFO
+        || id === EBMLId.TRACKS
+        || id === EBMLId.SEEK_HEAD
+        || id === EBMLId.VOID
+        || id === EBMLId.CRC32
+      ) {
+        await reader.skip(static_cast<int32>(length))
+        continue
+      }
+      else {
+        await this.syncTopLevelElement(formatContext)
+        continue
+      }
+
+      const ret = await this.parseBlock(formatContext, avpacket, indexSubtitles)
+      if (ret !== errorType.EAGAIN) {
         return ret
       }
     }
-    else if (id === EBMLId.SIMPLE_BLOCK) {
-      this.context.currentCluster.block = {
-        pos: formatContext.ioReader.getPos(),
-        size: length,
-        data: await formatContext.ioReader.readBuffer(static_cast<int32>(length))
-      }
-      let ret = await this.parseBlock(formatContext, avpacket)
-      if (ret === errorType.EAGAIN) {
-        return this.readAVPacket_(formatContext, avpacket)
-      }
-      else if (ret < 0) {
-        return ret
-      }
-    }
-    else if (id === EBMLId.BLOCK_GROUP) {
-      await parseEbmlSyntax(
-        formatContext,
-        length,
-        EbmlSyntaxBlockGroup,
-        this.context.currentCluster.blockGroup
-      )
-      let ret = await this.parseBlock(formatContext, avpacket)
-      if (ret === errorType.EAGAIN) {
-        return this.readAVPacket_(formatContext, avpacket)
-      }
-      else if (ret < 0) {
-        return ret
-      }
-    }
-    else if (id === EBMLId.CUES
-      || id === EBMLId.TAGS
-      || id === EBMLId.ATTACHMENTS
-      || id === EBMLId.CHAPTERS
-      || id === EBMLId.INFO
-      || id === EBMLId.TRACKS
-      || id === EBMLId.SEEK_HEAD
-    ) {
-      await formatContext.ioReader.skip(static_cast<int32>(length))
-      return this.readAVPacket_(formatContext, avpacket)
-    }
-    else {
-      await this.syncTopLevelElement(formatContext)
-      return this.readAVPacket_(formatContext, avpacket)
-    }
-    return 0
+    return errorType.EAGAIN
   }
 
   public async readAVPacket(formatContext: AVIFormatContext, avpacket: pointer<AVPacket>): Promise<number> {
+    const indexSubtitles = this.subtitleIndexPosition === formatContext.ioReader.getPos()
     try {
-      return await this.readAVPacket_(formatContext, avpacket)
+      const ret = await this.readAVPacket_(formatContext, avpacket, indexSubtitles)
+      if (ret === 0 && indexSubtitles) {
+        this.advanceSubtitleIndex(formatContext)
+      }
+      return ret
     }
     catch (error) {
       if (formatContext.ioReader.error !== IOError.END
@@ -1147,6 +1197,75 @@ export default class IMatroskaFormat extends IFormat {
       }
       return formatContext.ioReader.error
     }
+  }
+
+  private advanceSubtitleIndex(formatContext: AVIFormatContext) {
+    this.subtitleIndexPosition = formatContext.ioReader.getPos()
+    this.subtitleIndexTimeCode = this.context.currentCluster.timeCode
+  }
+
+  public async getSeekSubtitlePackets(formatContext: AVIFormatContext, timestamp: int64, streamIndexes?: Set<number>) {
+    const boundary = this.seekClusterPosition
+    if (this.subtitleIndexPosition < 0n || boundary <= this.context.firstCluster
+      || (streamIndexes && !Array.from(streamIndexes).some((index) => this.subtitleStreams.has(index)))) {
+      return []
+    }
+
+    // Video cues locate clusters. In files without subtitle cues, inspect the
+    // unread part of the prefix for packets whose display time crosses the seek.
+    if (this.subtitleIndexPosition < boundary) {
+      const reader = formatContext.ioReader
+      const position = reader.getPos()
+      const cluster = this.context.currentCluster
+      const maxPts = this.context.maxPts
+      const packetBuffer = formatContext.interval.packetBuffer
+      const packet = createAVPacket()
+      formatContext.interval.packetBuffer = []
+      this.context.currentCluster = {
+        pos: -1n,
+        timeCode: this.subtitleIndexTimeCode,
+        block: { pos: -1n, size: -1n },
+        blockGroup: { block: null }
+      }
+      try {
+        await reader.seek(this.subtitleIndexPosition)
+        while (!(reader.flags & IOFlags.ABORT) && reader.getPos() < boundary) {
+          const ret = await this.readAVPacket_(formatContext, packet, true, boundary)
+          if (ret !== 0 && (ret !== errorType.EAGAIN || reader.getPos() !== boundary)) {
+            break
+          }
+          this.advanceSubtitleIndex(formatContext)
+          unrefAVPacket(packet)
+          formatContext.interval.packetBuffer.forEach(destroyAVPacket)
+          formatContext.interval.packetBuffer.length = 0
+        }
+      }
+      catch (error) {
+        logger.warn(`could not recover Matroska seek subtitles: ${error}`)
+      }
+      finally {
+        destroyAVPacket(packet)
+        formatContext.interval.packetBuffer.forEach(destroyAVPacket)
+        formatContext.interval.packetBuffer = packetBuffer
+        this.context.currentCluster = cluster
+        this.context.maxPts = maxPts
+        if (!(reader.flags & IOFlags.ABORT)) {
+          await reader.seek(position, false, false)
+        }
+      }
+    }
+
+    const packets: AVPacketSerialize[] = []
+    for (const packet of this.subtitlePackets) {
+      if (packet.pos >= boundary) {
+        break
+      }
+      if ((!streamIndexes || streamIndexes.has(packet.streamIndex))
+        && avRescaleQ(packet.pts + packet.duration, packet.timeBase, AV_MILLI_TIME_BASE_Q) > timestamp) {
+        packets.push(packet)
+      }
+    }
+    return packets
   }
 
   private async syncTopLevelElement(formatContext: AVIFormatContext, analyzeCount: int32 = 3) {
@@ -1229,6 +1348,7 @@ export default class IMatroskaFormat extends IFormat {
 
   public async seek(formatContext: AVIFormatContext, stream: AVStream, timestamp: int64, flags: int32): Promise<int64> {
 
+    this.seekClusterPosition = -1n
     const now = formatContext.ioReader.getPos()
 
     if (flags & AVSeekFlags.BYTE) {
@@ -1274,6 +1394,7 @@ export default class IMatroskaFormat extends IFormat {
 
     if (pos !== NOPTS_VALUE_BIGINT) {
       await formatContext.ioReader.seek(pos)
+      this.seekClusterPosition = pos
       return now
     }
 
