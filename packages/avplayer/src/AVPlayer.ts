@@ -1193,6 +1193,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   private async replayTo(timestamp: int64) {
 
     let seekedTimestamp = NOPTS_VALUE_BIGINT
+    let pausedSubtitle = false
 
     if (defined(ENABLE_PROTOCOL_DASH) && this.isDash()
       || defined(ENABLE_PROTOCOL_HLS) && this.isHls()
@@ -1211,7 +1212,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
     }
     else {
-      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME)
+      const subtitleDelay = await this.prepareMatroskaSubtitleSeek()
+      pausedSubtitle = subtitleDelay !== undefined && !!this.subtitleRender
+      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, -1, subtitleDelay)
     }
 
     if (this.subtitleRender) {
@@ -1222,6 +1225,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
 
     if (seekedTimestamp < 0n) {
+      if (pausedSubtitle) {
+        this.subtitleRender.start()
+      }
       return seekedTimestamp
     }
 
@@ -3041,7 +3047,8 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
     }
     else {
-      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex)
+      const subtitleDelay = await this.prepareMatroskaSubtitleSeek()
+      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex, subtitleDelay)
     }
 
     if ((defined(ENABLE_PROTOCOL_DASH) || defined(ENABLE_PROTOCOL_HLS)) && this.subtitleTaskId && this.selectedSubtitleStream) {
@@ -3135,6 +3142,18 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
 
     return seekedTimestamp >= 0n ? (seekedTimestamp > timestamp ? seekedTimestamp : timestamp) : seekedTimestamp
+  }
+
+  private async prepareMatroskaSubtitleSeek() {
+    if (defined(ENABLE_SUBTITLE_RENDER)
+      && (this.formatContext.format === AVFormat.MATROSKA || this.formatContext.format === AVFormat.WEBM)) {
+      if (!this.subtitleRender) {
+        return 0n
+      }
+      if (await this.subtitleRender.beforeSeek(this.taskId)) {
+        return this.subtitleRender.getDelay()
+      }
+    }
   }
 
   /**
