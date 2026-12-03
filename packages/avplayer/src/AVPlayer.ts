@@ -3015,6 +3015,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
   private async doSeek(timestamp: int64, streamIndex: int32, options: {
     onBeforeSeek?: Function
+    readOnDemand?: boolean
   } = {}) {
 
     if (defined(ENABLE_MSE) && this.useMSE) {
@@ -3048,7 +3049,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
     else {
       const subtitleDelay = await this.prepareMatroskaSubtitleSeek()
-      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex, subtitleDelay)
+      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex, subtitleDelay, options.readOnDemand)
     }
 
     if ((defined(ENABLE_PROTOCOL_DASH) || defined(ENABLE_PROTOCOL_HLS)) && this.subtitleTaskId && this.selectedSubtitleStream) {
@@ -3216,7 +3217,21 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
           return ret
         }
         else {
-          let ret = await this.doSeek(timestamp, streamIndex)
+          // Keep background buffering from delaying A/V synchronization after seeking.
+          const readOnDemand = (this.lastStatus === AVPlayerStatus.PLAYED || this.lastStatus === AVPlayerStatus.PAUSED)
+            && !this.useMSE
+            && this.formatContext.format === AVFormat.MATROSKA
+            && is.string(this.source)
+            && !this.source.startsWith('blob:')
+            && !!this.selectedAudioStream
+            && !!this.selectedVideoStream
+            && !this.isAttachmentPicture(this.selectedVideoStream)
+
+          const ret = await this.doSeek(timestamp, streamIndex, { readOnDemand }).finally(() => {
+            if (readOnDemand) {
+              return AVPlayer.DemuxerThread?.resumePrefetch(this.taskId)
+            }
+          })
           if (ret < 0) {
             logger.error(`seek failed, error code ${ret}, taskId: ${this.taskId}`)
             return ret
