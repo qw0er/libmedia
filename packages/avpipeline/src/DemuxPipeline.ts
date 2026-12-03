@@ -157,6 +157,7 @@ type SelfTask = DemuxTaskOptions & {
 
   demuxEnded: boolean
   loop: LoopTask
+  readOnDemand?: boolean
 
   gopCounter: int32
   lastKeyFramePts: int64
@@ -1093,7 +1094,8 @@ export default class DemuxPipeline extends Pipeline {
             const stream = task.formatContext.streams.find((stream) => {
               return stream.index === streamIndex
             })
-            if (list.length < minQueueLength
+            const needsPackets = task.readOnDemand ? task.cacheRequests.has(streamIndex) : list.length < minQueueLength
+            if (needsPackets
               && (stream.codecpar.codecType !== AVMediaType.AVMEDIA_TYPE_SUBTITLE
                 && !(stream.disposition & AVDisposition.ATTACHED_PIC)
                 || task.cacheAVPackets.size === 1
@@ -1172,7 +1174,14 @@ export default class DemuxPipeline extends Pipeline {
     return task.recoveringSubtitles
   }
 
-  public async seek(taskId: string, timestamp: int64, flags: int32, streamIndex: int32 = -1, subtitleDelay?: int64): Promise<int64> {
+  public async seek(
+    taskId: string,
+    timestamp: int64,
+    flags: int32,
+    streamIndex: int32 = -1,
+    subtitleDelay?: int64,
+    readOnDemand = false
+  ): Promise<int64> {
     const task = this.tasks.get(taskId)
     if (task) {
       const matroska = defined(ENABLE_DEMUXER_MATROSKA) && subtitleDelay !== undefined
@@ -1248,6 +1257,7 @@ export default class DemuxPipeline extends Pipeline {
               this.queueSeekSubtitles(task, packets)
             }
             this.doAttachedPicture(task)
+            task.readOnDemand = readOnDemand
             task.loop.start()
             return landed
           }
@@ -1281,6 +1291,16 @@ export default class DemuxPipeline extends Pipeline {
         }
         this.queueSeekSubtitles(task, packets)
         return timestamp
+      }
+    }
+  }
+
+  public async resumePrefetch(taskId: string): Promise<void> {
+    const task = this.tasks.get(taskId)
+    if (task?.readOnDemand) {
+      task.readOnDemand = false
+      if (task.loop?.isStarted()) {
+        task.loop.resetInterval()
       }
     }
   }
