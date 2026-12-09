@@ -104,6 +104,10 @@ import {
 } from '@libmedia/common/io'
 import { parseDVDecoderConfigurationRecord } from './isom/dovi'
 
+// Cap network seek subtitle recovery so seeking far into a remote MKV does not
+// sequentially download hundreds of megabytes of interleaved media blocks.
+const MAX_NETWORK_SEEK_SUBTITLE_SCAN_BYTES = 4n * 1024n * 1024n
+
 /**
  * 毫秒时间戳转 hh:mm:ss.mill
  * 
@@ -838,7 +842,11 @@ export default class IMatroskaFormat extends IFormat {
     this.context.currentCluster.blockGroup = { block: null }
   }
 
-  private async parseBlock(formatContext: AVIFormatContext, packet: pointer<AVPacket>, indexSubtitles: boolean) {
+  private async parseBlock(
+    formatContext: AVIFormatContext,
+    packet: pointer<AVPacket>,
+    subtitleTarget?: AVPacketSerialize[]
+  ) {
 
     const buffer = this.context.currentCluster.block?.data || this.context.currentCluster.blockGroup.block?.data
     if (!buffer) {
@@ -1042,8 +1050,8 @@ export default class IMatroskaFormat extends IFormat {
         this.processAss(avpacket, stream)
       }
 
-      if (indexSubtitles && isTextSubtitle && duration > 0n) {
-        this.subtitlePackets.push(serializeAVPacket(avpacket))
+      if (subtitleTarget && isTextSubtitle && duration > 0n) {
+        subtitleTarget.push(serializeAVPacket(avpacket))
       }
 
       if (i !== 0) {
@@ -1087,7 +1095,7 @@ export default class IMatroskaFormat extends IFormat {
   private async readAVPacket_(
     formatContext: AVIFormatContext,
     avpacket: pointer<AVPacket>,
-    indexSubtitles: boolean,
+    subtitleTarget?: AVPacketSerialize[],
     scanUntil?: int64
   ): Promise<number> {
 
@@ -1170,7 +1178,7 @@ export default class IMatroskaFormat extends IFormat {
         continue
       }
 
-      const ret = await this.parseBlock(formatContext, avpacket, indexSubtitles)
+      const ret = await this.parseBlock(formatContext, avpacket, subtitleTarget)
       if (ret !== errorType.EAGAIN) {
         return ret
       }
@@ -1181,7 +1189,7 @@ export default class IMatroskaFormat extends IFormat {
   public async readAVPacket(formatContext: AVIFormatContext, avpacket: pointer<AVPacket>): Promise<number> {
     const indexSubtitles = this.subtitleIndexPosition === formatContext.ioReader.getPos()
     try {
-      const ret = await this.readAVPacket_(formatContext, avpacket, indexSubtitles)
+      const ret = await this.readAVPacket_(formatContext, avpacket, indexSubtitles ? this.subtitlePackets : undefined)
       if (ret === 0 && indexSubtitles) {
         this.advanceSubtitleIndex(formatContext)
       }
@@ -1204,6 +1212,34 @@ export default class IMatroskaFormat extends IFormat {
     this.subtitleIndexTimeCode = this.context.currentCluster.timeCode
   }
 
+  private findSeekSubtitleScanStart(boundary: int64, maxBytes: int64): int64 | undefined {
+    const minPos = boundary > maxBytes ? boundary - maxBytes : 0n
+    let start: int64 | undefined
+    const consider = (pos: int64) => {
+      if (pos >= this.subtitleIndexPosition && pos >= minPos && pos < boundary) {
+        if (start === undefined || pos < start) {
+          start = pos
+        }
+      }
+    }
+    if (this.context.cues?.entry.length) {
+      for (const cue of this.context.cues.entry) {
+        if (!cue.pos) {
+          continue
+        }
+        for (const entry of cue.pos) {
+          if (entry.pos !== undefined) {
+            consider(entry.pos + this.context.segmentStart)
+          }
+        }
+      }
+    }
+    for (const cluster of this.context.clusterIndexes) {
+      consider(cluster.pos)
+    }
+    return start
+  }
+
   public async getSeekSubtitlePackets(formatContext: AVIFormatContext, timestamp: int64, streamIndexes?: Set<number>) {
     const boundary = this.seekClusterPosition
     if (this.subtitleIndexPosition < 0n || boundary <= this.context.firstCluster
@@ -1213,58 +1249,84 @@ export default class IMatroskaFormat extends IFormat {
 
     // Video cues locate clusters. In files without subtitle cues, inspect the
     // unread part of the prefix for packets whose display time crosses the seek.
+    // On network streams, bound the lookback window to nearby clusters so a far
+    // seek does not download hundreds of megabytes of interleaved media.
+    const scannedPackets: AVPacketSerialize[] = []
     if (this.subtitleIndexPosition < boundary) {
       const reader = formatContext.ioReader
-      const position = reader.getPos()
-      const cluster = this.context.currentCluster
-      const maxPts = this.context.maxPts
-      const packetBuffer = formatContext.interval.packetBuffer
-      const packet = createAVPacket()
-      formatContext.interval.packetBuffer = []
-      this.context.currentCluster = {
-        pos: -1n,
-        timeCode: this.subtitleIndexTimeCode,
-        block: { pos: -1n, size: -1n },
-        blockGroup: { block: null }
+      const gap = boundary - this.subtitleIndexPosition
+      const networkBounded = !!(reader.flags & IOFlags.NETWORK) && gap > MAX_NETWORK_SEEK_SUBTITLE_SCAN_BYTES
+      const scanStart = networkBounded
+        ? this.findSeekSubtitleScanStart(boundary, MAX_NETWORK_SEEK_SUBTITLE_SCAN_BYTES)
+        : this.subtitleIndexPosition
+
+      if (networkBounded) {
+        const message = scanStart !== undefined
+          ? `bounded Matroska seek subtitle scan to ${boundary - scanStart} bytes (skipped ${scanStart - this.subtitleIndexPosition} bytes)`
+          : `skipped Matroska seek subtitle prefix scan of ${gap} bytes`
+        logger.info(message)
       }
-      try {
-        await reader.seek(this.subtitleIndexPosition)
-        while (!(reader.flags & IOFlags.ABORT) && reader.getPos() < boundary) {
-          const ret = await this.readAVPacket_(formatContext, packet, true, boundary)
-          if (ret !== 0 && (ret !== errorType.EAGAIN || reader.getPos() !== boundary)) {
-            break
-          }
-          this.advanceSubtitleIndex(formatContext)
-          unrefAVPacket(packet)
-          formatContext.interval.packetBuffer.forEach(destroyAVPacket)
-          formatContext.interval.packetBuffer.length = 0
+
+      if (scanStart !== undefined) {
+        const contiguous = scanStart === this.subtitleIndexPosition
+        const subtitleTarget = contiguous ? this.subtitlePackets : scannedPackets
+        const position = reader.getPos()
+        const cluster = this.context.currentCluster
+        const maxPts = this.context.maxPts
+        const packetBuffer = formatContext.interval.packetBuffer
+        const packet = createAVPacket()
+        formatContext.interval.packetBuffer = []
+        this.context.currentCluster = {
+          pos: -1n,
+          timeCode: contiguous ? this.subtitleIndexTimeCode : 0n,
+          block: { pos: -1n, size: -1n },
+          blockGroup: { block: null }
         }
-      }
-      catch (error) {
-        logger.warn(`could not recover Matroska seek subtitles: ${error}`)
-      }
-      finally {
-        destroyAVPacket(packet)
-        formatContext.interval.packetBuffer.forEach(destroyAVPacket)
-        formatContext.interval.packetBuffer = packetBuffer
-        this.context.currentCluster = cluster
-        this.context.maxPts = maxPts
-        if (!(reader.flags & IOFlags.ABORT)) {
-          await reader.seek(position, false, false)
+        try {
+          await reader.seek(scanStart)
+          while (!(reader.flags & IOFlags.ABORT) && reader.getPos() < boundary) {
+            const ret = await this.readAVPacket_(formatContext, packet, subtitleTarget, boundary)
+            if (ret !== 0 && (ret !== errorType.EAGAIN || reader.getPos() !== boundary)) {
+              break
+            }
+            if (contiguous) {
+              this.advanceSubtitleIndex(formatContext)
+            }
+            unrefAVPacket(packet)
+            formatContext.interval.packetBuffer.forEach(destroyAVPacket)
+            formatContext.interval.packetBuffer.length = 0
+          }
+        }
+        catch (error) {
+          logger.warn(`could not recover Matroska seek subtitles: ${error}`)
+        }
+        finally {
+          destroyAVPacket(packet)
+          formatContext.interval.packetBuffer.forEach(destroyAVPacket)
+          formatContext.interval.packetBuffer = packetBuffer
+          this.context.currentCluster = cluster
+          this.context.maxPts = maxPts
+          if (!(reader.flags & IOFlags.ABORT)) {
+            await reader.seek(position, false, false)
+          }
         }
       }
     }
 
     const packets: AVPacketSerialize[] = []
-    for (const packet of this.subtitlePackets) {
-      if (packet.pos >= boundary) {
-        break
-      }
-      if ((!streamIndexes || streamIndexes.has(packet.streamIndex))
-        && avRescaleQ(packet.pts + packet.duration, packet.timeBase, AV_MILLI_TIME_BASE_Q) > timestamp) {
-        packets.push(packet)
+    const collect = (source: AVPacketSerialize[]) => {
+      for (const packet of source) {
+        if (packet.pos >= boundary) {
+          break
+        }
+        if ((!streamIndexes || streamIndexes.has(packet.streamIndex))
+          && avRescaleQ(packet.pts + packet.duration, packet.timeBase, AV_MILLI_TIME_BASE_Q) > timestamp) {
+          packets.push(packet)
+        }
       }
     }
+    collect(this.subtitlePackets)
+    collect(scannedPackets)
     return packets
   }
 

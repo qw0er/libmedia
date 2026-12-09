@@ -3196,8 +3196,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         const readOnDemand = (this.lastStatus === AVPlayerStatus.PLAYED || this.lastStatus === AVPlayerStatus.PAUSED)
           && !this.useMSE
           && this.formatContext.format === AVFormat.MATROSKA
-          && is.string(this.source)
-          && !this.source.startsWith('blob:')
+          && this.isRemoteUrlSource()
           && !!this.selectedAudioStream
           && !!this.selectedVideoStream
           && !this.isAttachmentPicture(this.selectedVideoStream)
@@ -3224,9 +3223,14 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
   }
 
+  private isRemoteUrlSource() {
+    return is.string(this.source) && !this.source.startsWith('blob:')
+  }
+
   private getEmbeddedSubtitleStream(id: number) {
     if (this.formatContext?.format !== AVFormat.MATROSKA || this.isLive_
       || (typeof this.source !== 'string' && !(this.source instanceof File))
+      || this.isRemoteUrlSource()
       || this.externalSubtitleTasks.some((task) => task.streamId === id)) {
       return
     }
@@ -3308,7 +3312,10 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     read: (taskId: string) => Promise<T>
   ): Promise<T | undefined> {
     const source = this.source
-    if (typeof source !== 'string' && !(source instanceof File)) return
+    if ((typeof source !== 'string' && !(source instanceof File)) || this.isRemoteUrlSource()) {
+      logger.warn(`skipped full-file embedded subtitle scan for remote source, taskId: ${this.taskId}`)
+      return
+    }
     const reader = new AVPlayer({ container: document.createElement('div'), enableWorker: this.options.enableWorker })
     const cancel = () => { void AVPlayer.DemuxerThread.stop(reader.taskId).catch(() => {}) }
     try {
