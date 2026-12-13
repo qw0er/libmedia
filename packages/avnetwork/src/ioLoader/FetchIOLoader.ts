@@ -230,7 +230,7 @@ export default class FetchIOLoader extends IOLoader {
   private getBandwidthReader(reader: ReadableStreamDefaultReader<Uint8Array<ArrayBufferLike>>, start: number) {
     const buffers: Uint8Array<ArrayBufferLike>[] = []
     let end = false
-    let readError: unknown
+    let readFailure: { error: unknown }
     let pending: () => void
     let totals = 0
     const me = this
@@ -260,7 +260,7 @@ export default class FetchIOLoader extends IOLoader {
           }
         }
         catch (error) {
-          readError = error
+          readFailure = { error }
           end = true
           if (pending) {
             pending()
@@ -274,8 +274,8 @@ export default class FetchIOLoader extends IOLoader {
             controller.enqueue(buffers.shift())
             return
           }
-          if (readError) {
-            controller.error(readError)
+          if (readFailure) {
+            controller.error(readFailure.error)
             return
           }
           if (end && !buffers.length) {
@@ -286,6 +286,9 @@ export default class FetchIOLoader extends IOLoader {
             pending = resolve
           })
         }
+      },
+      cancel() {
+        return reader.cancel()
       }
     })
     return stream.getReader()
@@ -306,7 +309,7 @@ export default class FetchIOLoader extends IOLoader {
     }
     const requestsRange = !this.options.isLive && !this.options.disableSegment
     if (requestsRange) {
-      params.headers['range'] = `bytes=${this.startBytes}-${this.endBytes > 0 ? this.endBytes : ''}`
+      params.headers['range'] = `bytes=${this.startBytes}-${this.endBytes >= 0 ? this.endBytes : ''}`
     }
 
     if (this.info.httpOptions?.credentials) {
@@ -345,17 +348,25 @@ export default class FetchIOLoader extends IOLoader {
         }
         if (requestsRange && res.status === 206) {
           const contentRange = res.headers.get('Content-Range')
-          const range = contentRange?.match(/^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i)
+          const range = contentRange?.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i)
+          const end = range ? Number(range[2]) : -1
           // Cross-origin responses may hide Content-Range. A resumed read must verify its offset.
           const invalidRange = contentRange === null
             ? resuming && this.startBytes > 0
-            : !range || Number(range[1]) !== this.startBytes || Number(range[2]) < this.startBytes
+            : !range || Number(range[1]) !== this.startBytes || !Number.isSafeInteger(end) || end < this.startBytes
+              || (this.endBytes >= 0 && end > this.endBytes)
+              || (range[3] !== '*' && end >= Number(range[3]))
           if (invalidRange) {
             await res.body?.cancel().catch(() => {})
             this.status = IOLoaderStatus.ERROR
             logger.error(`Invalid media Content-Range for requested offset ${this.startBytes}: ${contentRange}`)
             return
           }
+        }
+        else if (requestsRange) {
+          // A full response at byte zero is usable, but cannot be resumed with byte ranges.
+          this.supportRange = false
+          this.endBytes = -1
         }
         this.reader = this.options.enableBandwidthReader ? this.getBandwidthReader(res.body.getReader(), openStart) : res.body.getReader()
       }
@@ -375,7 +386,7 @@ export default class FetchIOLoader extends IOLoader {
         this.abortSleep_ = new Sleep(this.options.retryInterval)
         await this.abortSleep_
         this.abortSleep_ = null
-        if (this.aborted || this.fetchCancelled) {
+        if (this.fetchCancelled || this.aborted) {
           return
         }
         return this.openReader(resuming)
@@ -402,14 +413,13 @@ export default class FetchIOLoader extends IOLoader {
   }
 
   private async resetReader() {
-    if (this.reader) {
-      await this.reader.cancel().catch(() => {})
-      this.reader = null
-    }
+    const reader = this.reader
+    this.reader = null
     if (this.abortController) {
       this.abortController.abort()
       this.abortController = null
     }
+    await reader?.cancel().catch(() => {})
   }
 
   private async retryStreamRead(): Promise<boolean> {
@@ -429,19 +439,13 @@ export default class FetchIOLoader extends IOLoader {
       return false
     }
     this.startBytes = this.range.from + this.receivedLength
-    if (this.contentLength !== undefined && this.eofIndex >= 0 && this.supportRange) {
-      this.endBytes = Math.min(this.startBytes + this.options.preload - 1, this.eofIndex)
-    }
-    else {
-      this.endBytes = -1
-    }
     this.status = IOLoaderStatus.BUFFERING
     return true
   }
 
   private async readInterval(buffer: Uint8ArrayInterface, preLen: int32 = 0, resuming = false): Promise<number> {
 
-    if (this.fetchCancelled) {
+    if (this.fetchCancelled || this.aborted) {
       return IOError.END
     }
     if (this.status === IOLoaderStatus.ERROR) {
@@ -472,7 +476,7 @@ export default class FetchIOLoader extends IOLoader {
 
     if (!this.reader) {
       await this.openReader(resuming)
-      if (this.aborted || this.fetchCancelled) {
+      if (this.fetchCancelled || this.aborted) {
         return IOError.END
       }
       if (!this.reader) {
@@ -480,24 +484,16 @@ export default class FetchIOLoader extends IOLoader {
       }
     }
 
+    const expectedEnd = this.endBytes >= 0 ? this.endBytes : this.eofIndex
+    const currentOffset = this.range.from + this.receivedLength
     let result: ReadableStreamReadResult<Uint8Array>
+    let readFailure: { error: unknown }
     try {
       result = await this.reader.read()
     }
     catch (error) {
-      if (this.fetchCancelled || this.aborted) {
-        return IOError.END
-      }
-      if (await this.retryStreamRead()) {
-        return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen, true)
-      }
-      if (this.fetchCancelled || this.aborted) {
-        return IOError.END
-      }
-      await this.resetReader()
-      this.status = IOLoaderStatus.ERROR
-      logger.error(`Fetch stream read failed: ${error}`)
-      return IOError.NETWORK_ERROR
+      readFailure = { error }
+      result = { done: true, value: undefined }
     }
 
     if (this.fetchCancelled || this.aborted) {
@@ -506,8 +502,7 @@ export default class FetchIOLoader extends IOLoader {
     const { value, done } = result
 
     if (done) {
-      const expectedEnd = this.endBytes >= 0 ? this.endBytes : this.eofIndex
-      if (this.contentLength !== undefined && expectedEnd >= 0 && (this.receivedLength + this.range.from) < expectedEnd + 1) {
+      if (expectedEnd >= 0 ? currentOffset <= expectedEnd : readFailure) {
         if (await this.retryStreamRead()) {
           return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen, true)
         }
@@ -516,10 +511,10 @@ export default class FetchIOLoader extends IOLoader {
         }
         await this.resetReader()
         this.status = IOLoaderStatus.ERROR
-        logger.error('Fetch stream meet Early-EOF')
+        logger.error(readFailure ? `Fetch stream read failed: ${readFailure.error}` : 'Fetch stream meet Early-EOF')
         return IOError.NETWORK_ERROR
       }
-      else if (this.options.isLive || this.options.disableSegment || (this.receivedLength + this.range.from) >= this.eofIndex) {
+      else if (this.endBytes < 0 || (this.receivedLength + this.range.from) > this.eofIndex) {
         this.status = IOLoaderStatus.COMPLETE
         this.startBytes = 0
         return pos > 0 ? (pos + preLen) : (preLen > 0 ? preLen : IOError.END)
@@ -577,8 +572,9 @@ export default class FetchIOLoader extends IOLoader {
     this.aborted = false
     this.receivedLength = Number(pos) - this.range.from
     this.startBytes = Number(pos)
+    this.retryCount = 0
     if (!this.options.disableSegment) {
-      this.endBytes = Math.min(this.startBytes + this.options.preload, this.eofIndex)
+      this.endBytes = Math.min(this.startBytes + this.options.preload - 1, this.eofIndex)
     }
     this.buffers.length = 0
     if (this.status === IOLoaderStatus.COMPLETE || this.status === IOLoaderStatus.ERROR) {
@@ -612,15 +608,7 @@ export default class FetchIOLoader extends IOLoader {
 
   public async abort() {
     this.abortSleep()
-    if (!this.reader) {
-      return
-    }
-    await this.reader.cancel()
-    if (this.abortController) {
-      this.abortController.abort()
-      this.abortController = null
-    }
-    this.reader = null
+    await this.resetReader()
   }
 
   public async stop() {
