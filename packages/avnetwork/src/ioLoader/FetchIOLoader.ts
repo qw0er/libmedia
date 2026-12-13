@@ -291,7 +291,7 @@ export default class FetchIOLoader extends IOLoader {
     return stream.getReader()
   }
 
-  private async openReader() {
+  private async openReader(resuming = false) {
     const params: RequestInit = {
       method: 'GET',
       headers: {},
@@ -304,7 +304,8 @@ export default class FetchIOLoader extends IOLoader {
         params.headers[key] = value
       })
     }
-    if (!this.options.isLive && !this.options.disableSegment) {
+    const requestsRange = !this.options.isLive && !this.options.disableSegment
+    if (requestsRange) {
       params.headers['range'] = `bytes=${this.startBytes}-${this.endBytes > 0 ? this.endBytes : ''}`
     }
 
@@ -342,6 +343,20 @@ export default class FetchIOLoader extends IOLoader {
           logger.error(`Media HTTP range request ignored, status: ${res.status}`)
           return
         }
+        if (requestsRange && res.status === 206) {
+          const contentRange = res.headers.get('Content-Range')
+          const range = contentRange?.match(/^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i)
+          // Cross-origin responses may hide Content-Range. A resumed read must verify its offset.
+          const invalidRange = contentRange === null
+            ? resuming && this.startBytes > 0
+            : !range || Number(range[1]) !== this.startBytes || Number(range[2]) < this.startBytes
+          if (invalidRange) {
+            await res.body?.cancel().catch(() => {})
+            this.status = IOLoaderStatus.ERROR
+            logger.error(`Invalid media Content-Range for requested offset ${this.startBytes}: ${contentRange}`)
+            return
+          }
+        }
         this.reader = this.options.enableBandwidthReader ? this.getBandwidthReader(res.body.getReader(), openStart) : res.body.getReader()
       }
       else {
@@ -363,7 +378,7 @@ export default class FetchIOLoader extends IOLoader {
         if (this.aborted || this.fetchCancelled) {
           return
         }
-        return this.openReader()
+        return this.openReader(resuming)
       }
       else {
         this.status = IOLoaderStatus.ERROR
@@ -424,10 +439,13 @@ export default class FetchIOLoader extends IOLoader {
     return true
   }
 
-  private async readInterval(buffer: Uint8ArrayInterface, preLen: int32 = 0): Promise<number> {
+  private async readInterval(buffer: Uint8ArrayInterface, preLen: int32 = 0, resuming = false): Promise<number> {
 
     if (this.fetchCancelled) {
       return IOError.END
+    }
+    if (this.status === IOLoaderStatus.ERROR) {
+      return IOError.NETWORK_ERROR
     }
     let pos = 0
 
@@ -453,7 +471,7 @@ export default class FetchIOLoader extends IOLoader {
     }
 
     if (!this.reader) {
-      await this.openReader()
+      await this.openReader(resuming)
       if (this.aborted || this.fetchCancelled) {
         return IOError.END
       }
@@ -471,7 +489,7 @@ export default class FetchIOLoader extends IOLoader {
         return IOError.END
       }
       if (await this.retryStreamRead()) {
-        return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen)
+        return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen, true)
       }
       if (this.fetchCancelled || this.aborted) {
         return IOError.END
@@ -491,7 +509,7 @@ export default class FetchIOLoader extends IOLoader {
       const expectedEnd = this.endBytes >= 0 ? this.endBytes : this.eofIndex
       if (this.contentLength !== undefined && expectedEnd >= 0 && (this.receivedLength + this.range.from) < expectedEnd + 1) {
         if (await this.retryStreamRead()) {
-          return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen)
+          return this.readInterval(buffer.subarray(pos, undefined, true), pos + preLen, true)
         }
         if (this.fetchCancelled || this.aborted) {
           return IOError.END
@@ -563,7 +581,7 @@ export default class FetchIOLoader extends IOLoader {
       this.endBytes = Math.min(this.startBytes + this.options.preload, this.eofIndex)
     }
     this.buffers.length = 0
-    if (this.status === IOLoaderStatus.COMPLETE) {
+    if (this.status === IOLoaderStatus.COMPLETE || this.status === IOLoaderStatus.ERROR) {
       this.status = IOLoaderStatus.BUFFERING
     }
 
