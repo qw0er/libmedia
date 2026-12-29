@@ -198,6 +198,8 @@ export default class AssRender {
     const { svg, defs, scriptRes, box } = this.store
     svg.setAttributeNS(null, 'viewBox', `0 0 ${scriptRes.width} ${scriptRes.height}`)
 
+    // The filter definitions must not reserve space alongside the video.
+    svg.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0'
     svg.append(defs)
     options.container.append(svg)
 
@@ -330,6 +332,15 @@ export default class AssRender {
     }
     this.store.actives.length = 0
     this.store.space.length = 0
+  }
+
+  public updateVideoElement(dom: HTMLElement) {
+    const { observer, video } = this.store
+    observer.unobserve(video)
+    this.store.video = dom
+    // assjs captures the video element when it creates the resize callback.
+    this.resize_ = createResize(this, this.store)
+    observer.observe(dom)
   }
 
   public resize() {
