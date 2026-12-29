@@ -157,6 +157,7 @@ type SelfTask = VideoRenderTaskOptions & {
 
   loop: LoopTask
   render: ImageRender
+  viewportPending: boolean
   renderRedyed: boolean
   renderRecreateCount: number
 
@@ -207,6 +208,7 @@ export default class VideoRenderPipeline extends Pipeline {
       renderFrameCount: 0n,
 
       loop: null,
+      viewportPending: false,
       renderRedyed: false,
       currentPTS: NOPTS_VALUE_BIGINT,
       adjust: AdjustStatus.None,
@@ -469,6 +471,7 @@ export default class VideoRenderPipeline extends Pipeline {
     try {
       await task.render.init()
       task.render.viewport(task.viewportWidth, task.viewportHeight)
+      task.viewportPending = false
       task.render.setRotate(task.renderRotate ?? 0, false)
       task.render.enableHorizontalFlip(task.flipHorizontal ?? false)
       task.render.enableVerticalFlip(task.flipVertical ?? false)
@@ -670,7 +673,7 @@ export default class VideoRenderPipeline extends Pipeline {
             && !task.skipRender
             && (inWorker || (-diff < 100n) || (task.renderFrameCount & 0x01n))
           ) {
-            task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+            this.renderBackFrame(task)
             task.stats.videoFrameRenderCount++
             if (task.lastRenderTimestamp) {
               task.stats.videoFrameRenderIntervalMax = Math.max(
@@ -869,7 +872,7 @@ export default class VideoRenderPipeline extends Pipeline {
         task.render.setRenderMode(mode)
         nextTick(() => {
           if (task.pausing && task.backFrame && task.render) {
-            task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+            this.renderBackFrame(task)
           }
         })
       }
@@ -884,7 +887,7 @@ export default class VideoRenderPipeline extends Pipeline {
         task.render.setRotate(rotate)
         nextTick(() => {
           if (task.pausing && task.backFrame && task.render) {
-            task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+            this.renderBackFrame(task)
           }
         })
       }
@@ -899,7 +902,7 @@ export default class VideoRenderPipeline extends Pipeline {
         task.render.enableHorizontalFlip(enable)
         nextTick(() => {
           if (task.pausing && task.backFrame && task.render) {
-            task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+            this.renderBackFrame(task)
           }
         })
       }
@@ -914,26 +917,30 @@ export default class VideoRenderPipeline extends Pipeline {
         task.render.enableVerticalFlip(enable)
         nextTick(() => {
           if (task.pausing && task.backFrame && task.render) {
-            task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+            this.renderBackFrame(task)
           }
         })
       }
     }
   }
 
+  private renderBackFrame(task: SelfTask) {
+    if (task.viewportPending) {
+      task.render.viewport(task.viewportWidth, task.viewportHeight)
+      task.viewportPending = false
+    }
+    task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+  }
+
   public async resize(taskId: string, width: int32, height: int32) {
     const task = this.tasks.get(taskId)
     if (task) {
-      // A replacement renderer must start with the latest viewport.
+      // Resizing clears the canvas. Keep its last image until we can draw again.
       task.viewportWidth = width
       task.viewportHeight = height
-      if (task.render) {
-        task.render.viewport(width, height)
-        nextTick(() => {
-          if (task.pausing && task.backFrame && task.render) {
-            task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
-          }
-        })
+      task.viewportPending = true
+      if (task.pausing && task.backFrame && task.renderRedyed && task.render) {
+        this.renderBackFrame(task)
       }
     }
   }
@@ -1159,7 +1166,7 @@ export default class VideoRenderPipeline extends Pipeline {
         task.loop.start()
       }
       else if (task.backFrame) {
-        task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+        this.renderBackFrame(task)
       }
 
       logger.debug(`after seek end, taskId: ${task.taskId}`)
@@ -1181,7 +1188,7 @@ export default class VideoRenderPipeline extends Pipeline {
             AV_TIME_BASE_Q,
             AV_MILLI_TIME_BASE_Q
           )
-        task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+        this.renderBackFrame(task)
         task.stats.videoCurrentTime = pts
         task.stats.videoFrameRenderCount++
         task.currentPTS = pts

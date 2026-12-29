@@ -1001,6 +1001,8 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     canvas.style.cssText = `
       width: 100%;
       height: 100%;
+      box-sizing: border-box;
+      object-fit: contain;
     `
     canvas.ondragstart = () => false
 
@@ -3775,6 +3777,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       this.video.style['object-fit'] = ObjectFitMap[this.renderMode]
     }
     else {
+      this.resetCanvasFit()
       this.VideoRenderThread?.setRenderMode(this.taskId, mode)
     }
     logger.info(`player call setRenderMode, mode: ${mode}, taskId: ${this.taskId}`)
@@ -3805,6 +3808,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       this.video.style.transform = this.getVideoTransformContext()
     }
     else {
+      this.resetCanvasFit()
       this.VideoRenderThread?.setRenderRotate(this.taskId, angle)
     }
     logger.info(`player call setRotate, angle: ${angle}, taskId: ${this.taskId}`)
@@ -3896,6 +3900,36 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
   }
 
+  private resetCanvasFit() {
+    if (this.canvas) {
+      this.canvas.style.objectFit = 'contain'
+      this.canvas.style.padding = ''
+    }
+  }
+
+  private fitCanvas(width: number, height: number) {
+    const canvas = this.canvas
+    const codecpar = this.selectedVideoStream?.codecpar
+    if (!canvas || !codecpar || this.renderMode !== RenderMode.FIT || this.renderRotate || this.isMediaStreamMode()) {
+      return
+    }
+
+    const sar = avQ2D(codecpar.sampleAspectRatio)
+    const videoWidth = this.GlobalData.stats.width || codecpar.width
+    const videoHeight = this.GlobalData.stats.height || codecpar.height
+    if (videoWidth <= 0 || videoHeight <= 0 || width <= 0 || height <= 0) {
+      return
+    }
+
+    // Fit the picture, not the old canvas's letterbox bars. Keep the outer
+    // canvas at full size so subtitle positioning still uses the entire viewport.
+    const ratio = videoWidth * (sar > 0 ? sar : 1) / videoHeight
+    const top = Math.max(0, (height - width / ratio) / 2)
+    const left = Math.max(0, (width - height * ratio) / 2)
+    canvas.style.padding = `${top}px ${left}px`
+    canvas.style.objectFit = 'cover'
+  }
+
   /**
    * 重置渲染视图大小
    * 
@@ -3904,6 +3938,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
    */
   public resize(width: number, height: number) {
     if (!this.useMSE) {
+      this.fitCanvas(width, height)
       this.VideoRenderThread?.resize(this.taskId, width, height)
     }
     logger.info(`player call resize, width: ${width}, height: ${height}, taskId: ${this.taskId}`)
@@ -4207,6 +4242,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
         logger.info(`changed selected video stream, from ${this.selectedVideoStream.id} to ${stream.id}, taskId: ${this.taskId}`)
         this.selectedVideoStream = stream
+        this.resetCanvasFit()
 
         if (defined(ENABLE_SUBTITLE_RENDER) && this.subtitleRender) {
           this.subtitleRender.updateVideoResolution(stream.codecpar.width, stream.codecpar.height)
