@@ -326,6 +326,8 @@ export default class VideoRenderPipeline extends Pipeline {
       if (is.number(frame) && frame < 0) {
         task.ended = true
         task.frontFrame = null
+        task.seekSync?.()
+        task.seekSync = null
         return
       }
       assert(!isPointer(frame) || frame.data[0], 'got empty video frame')
@@ -1163,6 +1165,16 @@ export default class VideoRenderPipeline extends Pipeline {
 
       task.seeking = false
       if (!task.pausing) {
+        // Exclude time spent preparing either stream from the playback clock.
+        const target = timestamp >= 0n ? timestamp : task.currentPTS
+        if (task.renderRedyed && !task.skipRender && task.isSupport(task.backFrame)
+          && task.currentPTS - target <= 100n) {
+          this.renderBackFrame(task)
+          task.stats.videoFrameRenderCount++
+          task.renderFrameCount++
+          this.swap(task)
+        }
+        task.masterTimer.setMasterTime(target)
         task.loop.start()
       }
       else if (task.backFrame) {

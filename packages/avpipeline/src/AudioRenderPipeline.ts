@@ -774,6 +774,10 @@ export default class AudioRenderPipeline extends Pipeline {
 
       task.seeking = true
 
+      if (task.paddingAVFrame) {
+        task.avframePool.release(task.paddingAVFrame)
+        task.paddingAVFrame = nullptr
+      }
       if (task.stretchpitcher) {
         task.stretchpitcher.clear()
       }
@@ -873,6 +877,9 @@ export default class AudioRenderPipeline extends Pipeline {
   public async afterSeek(taskId: string, timestamp: int64) {
     const task = this.tasks.get(taskId)
     if (task) {
+      if (timestamp >= 0n && !task.pausing) {
+        task.masterTimer.setMasterTime(timestamp)
+      }
       task.seeking = false
       if (task.receivePCMSync) {
         task.receivePCMSync()
